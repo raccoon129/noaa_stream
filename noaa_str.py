@@ -1,6 +1,10 @@
-# rev 16.6.0
-# rev anterior: rev 16.5.0
+# rev 16.7.0
+# rev anterior: rev 16.6.0
 # Changelog:
+#   16.7.0 — Diagnóstico de caídas de Icecast: dj.verificar_stream() se llama antes de
+#            cada reporte, en la música de espera y al iniciar una alerta sísmica.
+#            El primer reporte del arranque corre en hilo aparte (antes bloqueaba el
+#            hilo que alimenta el stream) y la espera de arranque emite silencio.
 #   16.6.0 — Se integran las estaciones solares USNO: obtener_estaciones_solares()
 #            se llama una sola vez en iniciar_estacion(); en cada ciclo se calcula
 #            el evento cercano con obtener_evento_solar_cercano() y se pasa a
@@ -398,7 +402,9 @@ def preguntar_arranque_inicial() -> bool:
                         mins_r = restante // 60
                         segs_r = restante % 60
                         print(f"[RELOJ] - {estado.ts()} ⏳ Próximo reporte en {mins_r}m {segs_r:02d}s...")
-                    time.sleep(1)
+                    # Mantener alimentado el stream con silencio (1 s en tiempo real);
+                    # un time.sleep(1) dejaba a Icecast sin datos y soltaba la fuente.
+                    dj.transmitir_silencio(1.0, es_alarma=True)
                 print(f"[SISTEMA] - {estado.ts()} ▶  Hora alcanzada. Iniciando reporte programado.")
                 return True
             else:
@@ -434,9 +440,6 @@ def iniciar_estacion():
     # Inicializar el pipeline de audio
     dj.iniciar_o_reiniciar_stream()
 
-    # Lanzar watchdog que detecta y recupera caídas silenciosas del pipeline
-    dj.iniciar_watchdog(intervalo=15)
-
     # Iniciar el monitor de alertas sísmicas (SASSLA)
     sismo.iniciar_monitor()
 
@@ -447,7 +450,13 @@ def iniciar_estacion():
     # Pregunta de arranque interactivo
     ejecutar_ahora = preguntar_arranque_inicial()
     if ejecutar_ahora:
-        actualizar_audio_clima()
+        # En hilo aparte: si se ejecutara aquí, el hilo principal (que alimenta
+        # el stream) quedaría bloqueado minutos generando el reporte y Icecast
+        # desconectaría la fuente por source-timeout. Con la bandera activa el
+        # bucle del DJ entra en modo espera y reproduce música mientras tanto.
+        estado.actualizando_clima = True
+        threading.Thread(target=actualizar_audio_clima, daemon=True,
+                         name="reporte-inicial").start()
 
     # Lanzar el hilo del scheduler
     hilo_reloj = threading.Thread(target=hilo_programador, daemon=True)
@@ -463,6 +472,7 @@ def iniciar_estacion():
         if estado.alerta_sismica:
             print(f"\n[DJ] - {estado.ts()} 🚨 MODO ALERTA SÍSMICA ACTIVADO 🚨")
             reps = config.REPETICIONES_SIMULACRO if estado.sismo_es_simulacro else config.REPETICIONES_SISMO_REAL
+            dj.verificar_stream("alerta sísmica")
 
             # 1a. Reproducir la alerta sonora × N
             for i in range(reps):
@@ -522,6 +532,7 @@ def iniciar_estacion():
                 f"Reproduciendo pista de espera (Canción total #{contador_canciones})"
             )
             pista = dj.obtener_pista_aleatoria()
+            dj.verificar_stream("música de espera")
             if pista:
                 dj.inyectar_audio_al_stream(pista, es_espera=True)
             else:
@@ -534,6 +545,8 @@ def iniciar_estacion():
             if estado.actualizando_clima or estado.alerta_sismica:
                 reporte_interrumpido = True
                 break
+
+            dj.verificar_stream("reporte")
 
             # Intercalado sismo↔clima: pares=sismo, impares=clima
             if estado.sismo_intercalando and os.path.exists(config.ARCHIVO_SISMO_REPORTE) and i % 2 == 0:

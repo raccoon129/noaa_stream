@@ -1,6 +1,15 @@
-# rev 15.3.0
-# rev anterior: rev 15.2.0
+# rev 15.4.0
+# rev anterior: rev 15.3.0
 # Changelog:
+#   15.4.0 — Diagnóstico y recuperación de caídas de Icecast sin hilos ni logs:
+#            verificar_stream() (llamada por el DJ en cada reporte y pista de espera;
+#            corre en hilo corto, sin bloquear el audio) revisa pipeline + mountpoint,
+#            imprime una línea en consola y, si la falla se confirma (2 intentos), explica la causa (internet, stderr de ffmpeg) y reinicia al
+#            momento. El stderr de sox/ffmpeg se captura en memoria (10 líneas)
+#            en vez de DEVNULL. Reinicio con lock + backoff (varios hilos podían
+#            reiniciar a la vez, y sin límite si ffmpeg moría al instante).
+#            Se elimina el hilo watchdog y las opciones -reconnect* (inútiles
+#            en una salida Icecast).
 #   15.3.0 — Salida de audio local migrada de Bluetooth (BlueALSA) a tarjeta de
 #            sonido USB externa (cable auxiliar). config.BT_* → config.AUX_*.
 #            Pipeline tee bifurcado conserva la misma estructura; aplay ahora
@@ -34,12 +43,15 @@
 #   15.0.0 — Extracción del motor de audio a módulo independiente.
 
 import glob
+import json
 import os
 import random
+import socket
 import subprocess
 import threading
 import time
 import wave
+from collections import deque
 from typing import Optional
 try:
     import urllib.request as _urllib
@@ -48,6 +60,11 @@ except ImportError:
 
 import config
 import estado
+_lock_reinicio = threading.Lock()
+_verificando = threading.Lock()   # una verificación a la vez
+_ultimo_inicio = 0.0        # monotonic del último arranque del pipeline
+_reinicios_rapidos = 0      # reinicios con <60 s entre sí (backoff)
+_stderr_reciente = deque(maxlen=10)   # últimas líneas de stderr de sox/ffmpeg
 
 
 # ==========================================
@@ -95,12 +112,15 @@ def _construir_comando_stream():
             rate=config.SAMPLE_RATE
         )
     )
+    # Nota: ffmpeg NO puede reconectar una salida Icecast (-reconnect* es de
+    # entradas HTTP y aquí no hacía nada). Si se cae, el DJ lo detecta al escribir
+    # (Broken Pipe) y reinicia el pipeline al momento. El stderr se captura en
+    # memoria (_leer_stderr) para poder explicar la causa en consola.
     ffmpeg_a_icecast = (
-        "ffmpeg -hide_banner -loglevel error "
+        "ffmpeg -hide_banner -nostats -loglevel warning "
         "-re -i - "
         "-c:a libmp3lame -b:a {bitrate}k "
         "-ac 1 -content_type audio/mpeg -f mp3 "
-        "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
         "{url}".format(bitrate=config.ICECAST_BITRATE_K, url=icecast_url)
     )
 
@@ -165,43 +185,105 @@ def _construir_comando_stream():
 #   INICIALIZACIÓN / AUTO-RECUPERACIÓN DEL STREAM
 # ==========================================
 
-def iniciar_o_reiniciar_stream():
+def _leer_stderr(proc):
+    """Guarda en memoria las últimas líneas que sox/ffmpeg escriben por stderr."""
+    try:
+        for linea in proc.stderr:
+            texto = linea.decode("utf-8", errors="ignore").strip()
+            if texto:
+                _stderr_reciente.append(texto)
+    except Exception:
+        pass
+
+
+def _vigilar_proceso(proc, t_inicio):
+    """Avisa en consola, al instante, si el pipeline termina por su cuenta."""
+    rc = proc.wait()
+    if getattr(proc, "_deliberado", False):
+        return
+    time.sleep(0.3)   # dejar que _leer_stderr termine de vaciar el pipe
+    print(f"[STREAM] - {estado.ts()} ⚠️  El pipeline sox|ffmpeg terminó solo "
+          f"(rc={rc}) tras {time.monotonic() - t_inicio:.0f}s.")
+    for linea in list(_stderr_reciente)[-3:]:
+        print(f"[STREAM]   ffmpeg: {linea}")
+
+
+def _escribir_pcm(datos):
+    """
+    Escribe PCM al stdin del pipeline. Si el pipeline fue reemplazado mientras
+    se escribía (otro hilo ya lo reinició), el error se ignora.
+    """
+    proc = estado.flujo_radio
+    try:
+        proc.stdin.write(datos)
+        proc.stdin.flush()
+    except Exception:
+        if proc is not estado.flujo_radio:
+            return
+        raise
+
+
+def iniciar_o_reiniciar_stream(motivo="inicio"):
     """
     Crea o reinicia la tubería de audio completa.
     Mata los procesos previos y abre un nuevo Popen.
     Actualiza estado.flujo_radio con la nueva referencia.
+
+    Seguro entre hilos: un lock serializa los reinicios, ignora peticiones que
+    llegan <3 s después de un arranque y aplica backoff (1,3,5…15 s) si el
+    pipeline muere repetidamente, para no martillar a Icecast.
     """
-    print(f"\n[SISTEMA] - {estado.ts()} 🔄 Inicializando/Reiniciando tubería de transmisión...")
+    global _ultimo_inicio, _reinicios_rapidos
 
-    # Terminar pipeline anterior si existe
-    try:
-        if estado.flujo_radio:
-            estado.flujo_radio.terminate()
-    except Exception:
-        pass
+    with _lock_reinicio:
+        ahora = time.monotonic()
+        if _ultimo_inicio and (ahora - _ultimo_inicio) < 3 and motivo != "inicio":
+            time.sleep(1)   # evita bucles calientes en el hilo llamador
+            return
 
-    # Matar procesos huérfanos.
-    # Se usa sudo en ambos pkill porque el script se ejecuta como root
-    # (sudo python3) y los procesos hijo heredan ese UID. Sin sudo,
-    # pkill no puede señalar procesos root desde un contexto no root.
-    if config.AUX_HABILITADO:
-        subprocess.run("sudo pkill -f aplay", shell=True, stderr=subprocess.DEVNULL)
-    subprocess.run("sudo pkill -f ffmpeg", shell=True, stderr=subprocess.DEVNULL)
+        if _ultimo_inicio and (ahora - _ultimo_inicio) < 60:
+            _reinicios_rapidos += 1
+        else:
+            _reinicios_rapidos = 0
+        pausa = min(1 + 2 * _reinicios_rapidos, 15)
 
-    # Pausa breve para que el SO libere el puerto de Icecast antes de
-    # que ffmpeg intente reconectarse
-    time.sleep(1)
+        print(f"\n[SISTEMA] - {estado.ts()} 🔄 Reiniciando tubería de transmisión "
+              f"(motivo: {motivo}; pausa {pausa}s)...")
 
-    comando = _construir_comando_stream()
+        # Terminar pipeline anterior si existe
+        try:
+            if estado.flujo_radio:
+                estado.flujo_radio._deliberado = True
+                estado.flujo_radio.terminate()
+        except Exception:
+            pass
 
-    estado.flujo_radio = subprocess.Popen(
-        comando,
-        shell=True,
-        executable="/bin/bash",
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+        # Matar procesos huérfanos.
+        # Se usa sudo en ambos pkill porque el script se ejecuta como root
+        # (sudo python3) y los procesos hijo heredan ese UID. Sin sudo,
+        # pkill no puede señalar procesos root desde un contexto no root.
+        if config.AUX_HABILITADO:
+            subprocess.run("sudo pkill -f aplay", shell=True, stderr=subprocess.DEVNULL)
+        subprocess.run("sudo pkill -f ffmpeg", shell=True, stderr=subprocess.DEVNULL)
+
+        # Pausa para que Icecast libere el mountpoint antes de reconectar
+        time.sleep(pausa)
+        _stderr_reciente.clear()
+
+        proc = subprocess.Popen(
+            _construir_comando_stream(),
+            shell=True,
+            executable="/bin/bash",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        estado.flujo_radio = proc
+        _ultimo_inicio = time.monotonic()
+
+        threading.Thread(target=_leer_stderr, args=(proc,), daemon=True).start()
+        threading.Thread(target=_vigilar_proceso, args=(proc, _ultimo_inicio),
+                         daemon=True).start()
 
 
 # ==========================================
@@ -231,8 +313,7 @@ def transmitir_silencio(segundos, es_espera=False, es_alarma=False):
 
             t_inicio          = time.monotonic()
             frames_a_escribir = min(chunk, frames_totales - frames_escritos)
-            estado.flujo_radio.stdin.write(b"\x00" * (frames_a_escribir * 2))
-            estado.flujo_radio.stdin.flush()
+            _escribir_pcm(b"\x00" * (frames_a_escribir * 2))
             frames_escritos  += frames_a_escribir
 
             # Rate-limiting: respetar el tempo real del silencio
@@ -245,7 +326,7 @@ def transmitir_silencio(segundos, es_espera=False, es_alarma=False):
     except Exception as e:
         if _es_broken_pipe(e):
             print(f"[ERROR] - {estado.ts()} ⚠️  Stream roto (Broken Pipe). Intentando auto-recuperación...")
-            iniciar_o_reiniciar_stream()
+            iniciar_o_reiniciar_stream(motivo="Broken Pipe al transmitir silencio")
         else:
             print(f"[ERROR] - {estado.ts()} Stream cortado: {e}")
 
@@ -295,8 +376,7 @@ def inyectar_audio_al_stream(ruta_archivo, es_espera=False, es_alarma=False):
                 if not pcm_data:
                     break
 
-                estado.flujo_radio.stdin.write(pcm_data)
-                estado.flujo_radio.stdin.flush()
+                _escribir_pcm(pcm_data)
 
                 # Calcular cuánto tiempo debería haber durado este chunk
                 # frames_leidos = bytes / (canales * bytes_por_muestra)
@@ -313,7 +393,7 @@ def inyectar_audio_al_stream(ruta_archivo, es_espera=False, es_alarma=False):
                 f"[DJ] - {estado.ts()} ⚠️  Error crítico de tubería (Broken Pipe) "
                 f"con {ruta_archivo}. Reiniciando stream..."
             )
-            iniciar_o_reiniciar_stream()
+            iniciar_o_reiniciar_stream(motivo="Broken Pipe al inyectar audio")
         else:
             print(f"[DJ] - {estado.ts()} ⚠️  Error al inyectar {ruta_archivo}: {e}")
             transmitir_silencio(2)
@@ -321,103 +401,99 @@ def inyectar_audio_al_stream(ruta_archivo, es_espera=False, es_alarma=False):
 
 
 # ==========================================
-#   WATCHDOG DE PIPELINE
+#   VERIFICACIÓN PUNTUAL DEL STREAM
 # ==========================================
+# Sin hilos ni logs: el DJ llama verificar_stream() en momentos clave (cada
+# reporte, cada pista de espera). Si algo falla, lo explica en consola y
+# reinicia el pipeline al momento.
 
-def _icecast_stream_activo():
-    """
-    Consulta el endpoint JSON de estado de Icecast para verificar si el
-    mountpoint configurado tiene oyentes o al menos está montado y activo.
-
-    Retorna True si el mountpoint responde correctamente, False si no
-    aparece en el estado de Icecast o si Icecast no responde.
-    Este chequeo es más fiable que poll() porque detecta cuando ffmpeg
-    muere internamente pero bash/sox siguen vivos.
-    """
+def _icecast_estado():
+    """Consulta /status-json.xsl. Retorna (ok, detalle)."""
     if _urllib is None:
-        return True  # Sin urllib no podemos verificar; asumir activo
-
-    url = "http://{host}:{port}/status-json.xsl".format(
-        host=config.ICECAST_HOST,
-        port=config.ICECAST_PORT,
-    )
+        return True, "sin verificar"
+    url = "http://{h}:{p}/status-json.xsl".format(h=config.ICECAST_HOST, p=config.ICECAST_PORT)
+    mount = config.ICECAST_MOUNTPOINT
     try:
-        req = _urllib.urlopen(url, timeout=5)
-        datos = req.read().decode("utf-8", errors="ignore")
-        # El mountpoint configurado debe aparecer en la respuesta JSON
-        return config.ICECAST_MOUNTPOINT in datos
+        with _urllib.urlopen(url, timeout=4) as r:
+            texto = r.read().decode("utf-8", errors="ignore")
+    except Exception as e:
+        return False, "Icecast no responde ({})".format(type(e).__name__)
+    if mount not in texto:
+        return False, "mountpoint {} ausente (Icecast soltó la fuente)".format(mount)
+
+    oyentes = "?"
+    try:
+        fuentes = json.loads(texto)["icestats"].get("source") or []
+        if isinstance(fuentes, dict):
+            fuentes = [fuentes]
+        for s in fuentes:
+            if str(s.get("listenurl", "")).rstrip("/").endswith(mount):
+                oyentes = s.get("listeners", "?")
     except Exception:
-        # Icecast no responde en absoluto — también es fallo
-        return False
+        pass   # status-json.xsl a veces devuelve JSON inválido; el mount sí está
+    return True, "{} oyente(s)".format(oyentes)
 
 
-def _watchdog_stream(intervalo=15):
-    """
-    Hilo demonio que verifica cada `intervalo` segundos la salud real
-    del pipeline de audio usando dos estrategias complementarias:
-
-    1. poll() sobre flujo_radio: detecta si el proceso bash padre cayó.
-    2. Consulta HTTP al endpoint de estado de Icecast: detecta cuando
-       ffmpeg murió internamente pero bash/sox siguen vivos, o cuando
-       la conexión a Icecast se cortó silenciosamente.
-
-    Si cualquiera de las dos falla, reinicia el pipeline completo.
-    No actúa mientras actualizando_clima sea True.
-    """
-    # Espera inicial para dejar que el pipeline arranque antes del primer chequeo
-    time.sleep(intervalo * 2)
-
-    fallos_consecutivos = 0
-    MAX_FALLOS = 2   # Reiniciar solo si falla N veces seguidas (evita falsos positivos)
-
-    while True:
-        time.sleep(intervalo)
-        if estado.actualizando_clima or estado.alerta_sismica:
-            fallos_consecutivos = 0
-            continue
-
+def _hay_internet():
+    for host in ("1.1.1.1", "8.8.8.8"):
         try:
-            proceso_muerto = (
-                estado.flujo_radio is None
-                or estado.flujo_radio.poll() is not None
-            )
-            stream_caido = not _icecast_stream_activo()
+            socket.create_connection((host, 53), timeout=2).close()
+            return True
+        except OSError:
+            continue
+    return False
 
-            if proceso_muerto or stream_caido:
-                fallos_consecutivos += 1
-                causa = "proceso muerto" if proceso_muerto else "stream Icecast inactivo"
-                print(
-                    f"[WATCHDOG] - {estado.ts()} ⚠️  Fallo detectado: {causa} "
-                    f"({fallos_consecutivos}/{MAX_FALLOS})"
-                )
-                if fallos_consecutivos >= MAX_FALLOS:
-                    print(
-                        f"\n[WATCHDOG] - {estado.ts()} 🔄 Reiniciando pipeline "
-                        f"tras {MAX_FALLOS} fallos consecutivos..."
-                    )
-                    iniciar_o_reiniciar_stream()
-                    fallos_consecutivos = 0
-            else:
-                # Stream saludable — resetear contador
-                fallos_consecutivos = 0
 
+def _diagnosticar():
+    """Retorna (ok, detalle) del pipeline + Icecast."""
+    proc = estado.flujo_radio
+    if proc is None or proc.poll() is not None:
+        return False, "pipeline sox|ffmpeg muerto"
+    return _icecast_estado()
+
+
+def _verificar(contexto):
+    ok, detalle = _diagnosticar()
+    if ok:
+        print(f"[STREAM] - {estado.ts()} ✅ {contexto}: Icecast OK · {detalle}")
+        return
+
+    # Confirmar antes de actuar: la Pi con CPU saturada (TTS/sox) o un Icecast
+    # reiniciándose pueden fallar una consulta sin que el stream esté caído, y
+    # reiniciar el pipeline corta también la salida AUX/FM.
+    time.sleep(2)
+    ok, detalle = _diagnosticar()
+    if ok:
+        print(f"[STREAM] - {estado.ts()} ✅ {contexto}: falla transitoria, Icecast OK · {detalle}")
+        return
+
+    internet = "sí" if _hay_internet() else "NO"
+    print(f"[STREAM] - {estado.ts()} ❌ {contexto}: {detalle} · internet: {internet}")
+    for linea in list(_stderr_reciente)[-3:]:
+        print(f"[STREAM]   ffmpeg: {linea}")
+    iniciar_o_reiniciar_stream(motivo=detalle)
+
+
+def verificar_stream(contexto=""):
+    """
+    Comprueba que el pipeline esté vivo y que Icecast tenga montada la fuente.
+    NO bloquea al DJ (corre en un hilo corto): una consulta lenta no puede
+    provocar un hueco de audio en AUX/Icecast. Imprime una línea breve; si la
+    falla se confirma, muestra la causa (incluye si hay internet y lo último que
+    dijo ffmpeg) y reinicia el pipeline de inmediato. Solo corre una a la vez.
+    """
+    if not _verificando.acquire(blocking=False):
+        return
+
+    def _tarea():
+        try:
+            _verificar(contexto)
         except Exception as e:
-            print(f"[WATCHDOG] - {estado.ts()} ⚠️  Error en watchdog: {e}")
+            print(f"[STREAM] - {estado.ts()} ⚠️  Error al verificar: {e}")
+        finally:
+            _verificando.release()
 
-
-def iniciar_watchdog(intervalo=15):
-    """
-    Lanza el hilo watchdog como demonio.
-    Debe llamarse una sola vez desde noaa_str.py al arrancar la estación.
-    """
-    hilo = threading.Thread(
-        target=_watchdog_stream,
-        args=(intervalo,),
-        daemon=True,
-        name="watchdog-stream"
-    )
-    hilo.start()
-    print(f"[WATCHDOG] - {estado.ts()} ✅ Watchdog de pipeline iniciado (intervalo: {intervalo}s)")
+    threading.Thread(target=_tarea, daemon=True, name="verificar-stream").start()
 
 
 # ==========================================
