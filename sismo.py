@@ -61,8 +61,8 @@ _ESTADOS_MX = {
 }
 from sismo_flujo import flujo_alerta_sismica
 
-# Re-exportar para que noaa_str.py pueda hacer sismo.enriquecer_con_apis()
-from sismo_flujo import enriquecer_con_apis  # noqa: F401
+# Re-exportar para que noaa_str.py pueda usar enriquecer_con_apis() y verificar_respaldo_ssn_xml()
+from sismo_flujo import enriquecer_con_apis, verificar_respaldo_ssn_xml  # noqa: F401
 
 
 # ==========================================
@@ -265,8 +265,14 @@ def iniciar_monitor():
         async def handler(event):
             texto = event.raw_text
 
-            # Acumular datos silenciosamente si ya hay un evento activo
-            if estado.alerta_sismica or estado.sismo_activo:
+            # Acumular datos silenciosamente si ya hay un evento SASSLA en curso.
+            # Si el evento activo proviene solo del respaldo pasivo SSN XML, no bloquear
+            # una nueva alerta en tiempo real de SASSLA.
+            es_pasivo_xml = bool(
+                estado.datos_sismo
+                and estado.datos_sismo.get("origen_deteccion") == "SSN_XML_SIN_ALERTA"
+            )
+            if estado.alerta_sismica or (estado.sismo_activo and not es_pasivo_xml):
                 if estado.datos_sismo is not None:
                     _extraer_datos(texto, estado.datos_sismo)
                 return
@@ -328,7 +334,11 @@ def _iniciar_hilo_simulacros():
                 # Recargar caché si cambió el día
                 _cargar_cache_simulacros()
 
-                if _cache_simulacros_hoy and not estado.alerta_sismica and not estado.sismo_activo:
+                es_pasivo_xml = bool(
+                    estado.datos_sismo
+                    and estado.datos_sismo.get("origen_deteccion") == "SSN_XML_SIN_ALERTA"
+                )
+                if _cache_simulacros_hoy and not estado.alerta_sismica and (not estado.sismo_activo or es_pasivo_xml):
                     hora_actual_str = datetime.datetime.now().strftime("%H:%M")
 
                     if hora_actual_str in _cache_simulacros_hoy and hora_actual_str not in simulacros_ejecutados:

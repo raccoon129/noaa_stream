@@ -21,6 +21,7 @@
 
 import datetime
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -69,21 +70,76 @@ _ESTADOS_MX = {
 }
 
 
+import unicodedata
+
+# Mapa inverso (nombre sin acentos en mayúsculas → abreviatura SSN) y alias comunes
+def _sin_acentos(txt: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", txt)
+        if unicodedata.category(ch) != "Mn"
+    ).upper().strip()
+
+
+_NOMBRE_A_CLAVE_SSN = {_sin_acentos(nom): abr for abr, nom in _ESTADOS_MX.items()}
+_NOMBRE_A_CLAVE_SSN.update({
+    "DF": "CDMX",
+    "D.F": "CDMX",
+    "EDOMEX": "MEX",
+    "EDO MEX": "MEX",
+    "EDO. MEX": "MEX",
+})
+
+
+def _normalizar_clave_estado(token: str) -> str:
+    """Devuelve la clave canónica SSN (ej. 'CHIS', 'GRO', 'MEX') a partir de abreviatura o nombre."""
+    limpio = token.rstrip(".").strip()
+    mayus = limpio.upper()
+    if mayus in _ESTADOS_MX:
+        return mayus
+    sin_ac = _sin_acentos(limpio)
+    return _NOMBRE_A_CLAVE_SSN.get(sin_ac, mayus)
+
+
 def _expandir_estado(abrev: str) -> str:
     """Convierte la abreviatura del estado al nombre completo si existe en la tabla."""
-    return _ESTADOS_MX.get(abrev.upper().strip(), abrev)
+    clave = _normalizar_clave_estado(abrev)
+    return _ESTADOS_MX.get(clave, abrev.strip())
 
 
-def _fetch_ssn_root(max_intentos=3, pausa_s=3):
+_lock_xml_cache = threading.Lock()
+_cache_xml_bytes = None
+_cache_xml_ts = 0.0
+_CACHE_XML_TTL_S = 20.0
+
+
+def _fetch_ssn_root(max_intentos=3, pausa_s=3, forzar_red=False):
     """
-    Descarga el RSS del SSN con hasta max_intentos reintentos.
+    Descarga el RSS/XML del SSN con hasta max_intentos reintentos.
+    Mantiene una caché en memoria de corta duración (20 s) para evitar descargar
+    el mismo XML 3 o 4 veces seguidas dentro de un mismo ciclo de recolección
+    (Hidalgo + respaldo nacional + enriquecimiento + conteo de réplicas).
+    Con forzar_red=True ignora la caché (usado en alertas inmediatas SASSLA).
     Retorna el ElementTree root o None si todos los intentos fallan.
     """
+    global _cache_xml_bytes, _cache_xml_ts
+
+    if not forzar_red:
+        with _lock_xml_cache:
+            if _cache_xml_bytes and (time.monotonic() - _cache_xml_ts) <= _CACHE_XML_TTL_S:
+                try:
+                    return ET.fromstring(_cache_xml_bytes)
+                except Exception:
+                    pass
+
     for intento in range(1, max_intentos + 1):
         try:
             r = requests.get(config.SSN_RSS_URL, timeout=10)
             if r.status_code == 200:
-                return ET.fromstring(r.content)
+                root = ET.fromstring(r.content)
+                with _lock_xml_cache:
+                    _cache_xml_bytes = r.content
+                    _cache_xml_ts = time.monotonic()
+                return root
             print(f"[SISMO] ⚠️ SSN intento {intento}/{max_intentos}: HTTP {r.status_code}")
         except Exception as e:
             print(f"[SISMO] ⚠️ SSN intento {intento}/{max_intentos}: {e}")
@@ -96,28 +152,36 @@ def _parsear_items_ssn(root):
     """
     Parsea todos los <item> del RSS del SSN y devuelve una lista de dicts con:
       magnitud, ubicacion (texto completo con estado expandido), profundidad_km,
-      fecha_hora (str), dt (datetime), latitud, longitud.
+      fecha_hora (str), dt (datetime), latitud, longitud, es_preliminar (bool).
     """
     resultados = []
     for item in root.findall("./channel/item"):
-        # ── Título: "5.2, 25 km al OESTE de SAN MARCOS, GRO "
+        # ── Título: "5.2, 25 km al OESTE de SAN MARCOS, GRO" o "Preliminar: M 4.9, ..."
         title_el = item.find("title")
         title = title_el.text.strip() if title_el is not None and title_el.text else ""
+        es_preliminar = "preliminar" in title.lower()
 
         mag = None
         ubicacion = ""
-        m_title = re.match(r"^([\d.]+),\s*(.+)$", title)
+        estado_clave = ""
+        m_title = re.match(
+            r"^(?:Preliminar:\s*)?(?:(?:M|Magnitud)\s*)?([\d.]+),\s*(.+)$",
+            title,
+            re.IGNORECASE,
+        )
         if m_title:
             try:
                 mag = float(m_title.group(1))
             except ValueError:
                 pass
-            ubicacion_raw = m_title.group(2).strip()
+            ubicacion_raw = re.sub(r"\s+", " ", m_title.group(2)).strip()
+            ubicacion_raw = re.sub(r"\s*,\s*", ", ", ubicacion_raw)
             # Expandir abreviatura del estado (último token separado por coma)
             partes = ubicacion_raw.rsplit(",", 1)
             if len(partes) == 2:
                 loc_lugar = partes[0].strip()
                 edo_abrev = partes[1].strip()
+                estado_clave = _normalizar_clave_estado(edo_abrev)
                 ubicacion = f"{loc_lugar}, {_expandir_estado(edo_abrev)}"
             else:
                 ubicacion = ubicacion_raw
@@ -127,10 +191,12 @@ def _parsear_items_ssn(root):
         desc = desc_el.text if desc_el is not None and desc_el.text else ""
 
         dt_evento = None
-        m_fecha = re.search(r"Fecha:(\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})", desc)
+        m_fecha = re.search(r"Fecha:\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})", desc)
         if m_fecha:
             try:
-                dt_evento = datetime.datetime.strptime(m_fecha.group(1), "%Y-%m-%d %H:%M:%S")
+                dt_evento = datetime.datetime.strptime(
+                    f"{m_fecha.group(1)} {m_fecha.group(2)}", "%Y-%m-%d %H:%M:%S"
+                )
             except ValueError:
                 pass
 
@@ -142,7 +208,7 @@ def _parsear_items_ssn(root):
             except ValueError:
                 pass
 
-        # ── Coordenadas desde <geo:lat> / <geo:long> (más fiables que la URL)
+        # ── Coordenadas desde <geo:lat> / <geo:long>, con respaldo en Lat/Lon del CDATA
         lat_el = item.find(f"{{{_GEO_NS}}}lat")
         lon_el = item.find(f"{{{_GEO_NS}}}long")
         lat = None
@@ -157,21 +223,31 @@ def _parsear_items_ssn(root):
                 lon = float(lon_el.text.strip())
             except ValueError:
                 pass
+        if lat is None or lon is None:
+            m_coords = re.search(r"Lat/Lon:\s*(-?[\d.]+)/(-?[\d.]+)", desc)
+            if m_coords:
+                try:
+                    lat = float(m_coords.group(1))
+                    lon = float(m_coords.group(2))
+                except ValueError:
+                    pass
 
         resultados.append({
             "magnitud":       mag,
             "ubicacion":      ubicacion,
+            "estado_clave":   estado_clave,
             "profundidad_km": profundidad,
             "fecha_hora":     dt_evento.strftime("%Y-%m-%d %H:%M:%S") if dt_evento else None,
             "dt":             dt_evento,
             "latitud":        lat,
             "longitud":       lon,
+            "es_preliminar":  es_preliminar,
         })
 
     return resultados
 
 
-def consultar_ssn_xml(max_minutos_diff=5, hora_ref=None, lat_ref=None, lon_ref=None):
+def consultar_ssn_xml(max_minutos_diff=5, hora_ref=None, lat_ref=None, lon_ref=None, forzar_red=False):
     """
     Descarga el RSS del SSN (3 intentos) y localiza el evento relevante.
 
@@ -189,7 +265,7 @@ def consultar_ssn_xml(max_minutos_diff=5, hora_ref=None, lat_ref=None, lon_ref=N
     Retorna dict con: magnitud, ubicacion, profundidad_km, fecha_hora,
                       latitud, longitud — o None si no se encuentra.
     """
-    root = _fetch_ssn_root()
+    root = _fetch_ssn_root(forzar_red=forzar_red)
     if root is None:
         return None
 
@@ -245,8 +321,48 @@ def consultar_ssn_xml(max_minutos_diff=5, hora_ref=None, lat_ref=None, lon_ref=N
     return {k: v for k, v in primero.items() if k != "dt"}
 
 
-def buscar_replicas_ssn(hora_evento, min_mag=3.5):
-    """Busca sismos en el RSS del SSN que hayan ocurrido después de hora_evento."""
+def obtener_sismos_recientes_ssn(min_mag=5.0, max_minutos=180, estados_permitidos=None):
+    """
+    Descarga el XML del SSN y retorna todos los sismos con magnitud >= min_mag
+    ocurridos dentro de los últimos max_minutos y pertenecientes a estados_permitidos
+    (si se especifica una lista no vacía de claves SSN), ordenados de mayor a menor
+    magnitud (y del más reciente al más antiguo en caso de empate).
+    Usado como respaldo informativo cuando SASSLA no disparó alerta en Telegram.
+    """
+    root = _fetch_ssn_root()
+    if root is None:
+        return []
+
+    estados_set = (
+        {_normalizar_clave_estado(str(e)) for e in estados_permitidos if str(e).strip()}
+        if estados_permitidos
+        else None
+    )
+
+    ahora = datetime.datetime.now()
+    candidatos = []
+    for c in _parsear_items_ssn(root):
+        mag = c.get("magnitud")
+        dt_ev = c.get("dt")
+        if mag is None or dt_ev is None or mag < min_mag:
+            continue
+        if estados_set is not None and c.get("estado_clave") not in estados_set:
+            continue
+        antiguedad_min = (ahora - dt_ev).total_seconds() / 60.0
+        if -5.0 <= antiguedad_min <= max_minutos:
+            candidatos.append(c)
+
+    candidatos.sort(key=lambda x: (-x["magnitud"], -x["dt"].timestamp()))
+    return candidatos
+
+
+def buscar_replicas_ssn(hora_evento, min_mag=3.5, lat_ref=None, lon_ref=None):
+    """
+    Busca réplicas en el XML del SSN posteriores a hora_evento.
+    Si se proporcionan lat_ref y lon_ref del sismo principal, filtra únicamente
+    eventos dentro de SISMO_RADIO_COINCIDENCIA_KM para no contar sismos lejanos
+    no relacionados en otros estados de la República.
+    """
     replicas = []
     root = _fetch_ssn_root()
     if root is None:
@@ -255,8 +371,18 @@ def buscar_replicas_ssn(hora_evento, min_mag=3.5):
     for c in _parsear_items_ssn(root):
         if c["dt"] and c["dt"] > hora_evento:
             mag = c["magnitud"] or 0.0
-            if mag >= min_mag:
-                replicas.append({"magnitud": mag, "titulo": c["ubicacion"]})
+            if mag < min_mag:
+                continue
+            if (
+                lat_ref is not None and lon_ref is not None
+                and c.get("latitud") is not None and c.get("longitud") is not None
+            ):
+                dist_km = (
+                    ((c["latitud"] - float(lat_ref)) ** 2 + (c["longitud"] - float(lon_ref)) ** 2) ** 0.5
+                ) * 111.0
+                if dist_km > config.SISMO_RADIO_COINCIDENCIA_KM:
+                    continue
+            replicas.append({"magnitud": mag, "titulo": c["ubicacion"]})
 
     return replicas
 

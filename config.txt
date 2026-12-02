@@ -1,0 +1,190 @@
+# ==========================================
+#   IDENTIFICACIÓN DE LA ESTACIÓN
+# ==========================================
+
+# Nombre de la ciudad tal como lo entiende la API de OpenWeatherMap (ej. "Ciudad, MX")
+CIUDAD               = ""
+
+# Nombre del municipio tal como aparece en los datos de CONAGUA (sin coma ni sufijo de país)
+MUNICIPIO_CONAGUA    = ""
+
+# Clave de estado CONAGUA (13 = Hidalgo)
+CLAVE_ESTADO_CONAGUA = ""
+
+# Coordenadas geográficas de la estación (usadas por Open-Meteo AQI)
+LATITUD              = ""
+LONGITUD             = ""
+
+# Altitud de la estación en metros sobre el nivel del mar.
+# Afecta: umbral de alarma de helada (isoterma de 0°C) y escala de CAPE
+# calibrada por altitud en meteorologo.py y en el prompt de IA.
+ALTITUD_M            = 0
+
+# Frecuencia y potencia de la transmisión FM (informativos; se incluyen en el guion)
+FRECUENCIA_FM        = ""
+POTENCIA_MW          = ""
+
+# ==========================================
+#   CREDENCIALES DE APIs METEOROLÓGICAS
+# ==========================================
+
+OWM_API_KEY = ""
+
+# ==========================================
+#   CREDENCIALES Y MODELOS DE IA
+# ==========================================
+
+GEMINI_API_KEY        = ""
+MODELO_GEMINI          = "gemini-4-hydrogen"
+MODELO_GEMINI_RESPALDO = "gemini-3.8-flash"
+# Tercer intento Gemini (opcional). Si se deja como cadena vacía, se omite en la cascada.
+MODELO_GEMINI_EXTRA    = "gemini-3.5-flash-lite"
+
+OPENROUTER_API_KEY         = ""   # Obtener en https://openrouter.ai/settings/keys
+MODELO_OPENROUTER          = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+# Modelo de reserva para OpenRouter. Si el principal falla, se intenta con este.
+# Dejar como cadena vacía para deshabilitarlo.
+MODELO_OPENROUTER_RESPALDO = "inclusionai/ling-3.0-flash-sante:free"
+
+# ==========================================
+#   BASE DE DATOS MySQL
+# ==========================================
+
+BD_CONFIG = {
+    "host":               "",
+    "port":               3306,
+    "database":           "",
+    "user":               "",
+    "password":           "",
+    "charset":            "utf8mb4",
+    "connection_timeout": 10,
+}
+
+# ==========================================
+#   SÍNTESIS DE VOZ (TTS)
+# ==========================================
+
+# Voz de edge-tts a utilizar
+VOZ_TTS = "es-MX-DaliaNeural"
+
+# Frecuencia de muestreo objetivo de todo el pipeline de audio (Hz)
+SAMPLE_RATE = 22050
+
+# ==========================================
+#   RUTAS DE ARCHIVOS
+# ==========================================
+
+CARPETA_MUSICA    = "pistas_musicales"
+
+# Archivo WAV maestro que el DJ inyecta al stream en bucle
+ARCHIVO_CLIMA     = "clima_actual.wav"
+
+# Archivos temporales de síntesis (se sobreescriben en cada ciclo)
+ARCHIVO_TEMP_MP3  = "temp_clima.mp3"
+ARCHIVO_TEMP_WAV  = "temp_clima.wav"
+
+# Archivo de texto con el guion antes de sintetizarlo
+ARCHIVO_TEXTO     = "guion.txt"
+
+# Archivo JSON para el monitor web en vivo
+ARCHIVO_DATOS_WEB = "datos.json"
+
+# ==========================================
+#   STREAM DE AUDIO
+# ==========================================
+
+# --- Icecast (transmisión a internet — permanente) ---
+ICECAST_HOST        = "localhost"
+ICECAST_PORT        = 8000
+ICECAST_MOUNTPOINT  = "/stream"
+ICECAST_PASSWORD    = ""
+ICECAST_USER        = "source"
+
+# Bitrate del stream MP3 hacia Icecast (kbps)
+ICECAST_BITRATE_K   = 16
+
+# --- Auxiliar (salida de audio local por tarjeta USB hacia transmisor FM) ---
+# AUX_HABILITADO: activar salida de audio a tarjeta de sonido USB externa vía ALSA.
+# AUX_DISPOSITIVO: nombre del dispositivo ALSA de la tarjeta USB.
+#   Formato típico: "plughw:1,0" (plughw permite conversión automática de formato).
+#   Verificar el índice real con: aplay -l
+# AUX_SAMPLE_RATE_SALIDA: frecuencia de muestreo para la rama auxiliar. Usar 22050
+#   para evitar resampleo (mismo que el pipeline). Cambiar a 44100 si la tarjeta USB
+#   no acepta 22050 Hz.
+AUX_HABILITADO         = False
+AUX_DISPOSITIVO        = "plughw:1,0"
+AUX_SAMPLE_RATE_SALIDA = 22050
+
+# ==========================================
+#   SCHEDULER DE ACTUALIZACIONES
+# ==========================================
+
+# Lista maestra de horarios de actualización (HH:MM)
+# Usada por el programador y la pregunta de arranque interactivo
+HORAS_PROGRAMADAS = [
+    "01:00", "01:30", "02:00", "02:30", "03:00", "03:30", "04:00", "04:30",
+    "05:00", "05:30", "06:01", "06:30", "07:00", "07:30", "08:00", "08:30",
+    "09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "12:00",
+    "12:30", "13:00", "13:30", "14:00", "14:30", "15:00", "15:30",
+    "16:00", "16:30", "17:00", "17:30", "18:00", "18:30", "19:00",
+    "19:30", "20:00", "20:30", "21:00", "21:30", "22:00", "22:30",
+    "23:00", "23:30", "00:01"
+]
+
+# ==========================================
+#   CONFIGURACIÓN SÍSMICA
+# ==========================================
+
+# --- Telegram (Telethon) ---
+# Obtener en https://my.telegram.org → API development tools
+TELEGRAM_API_ID   = 0
+TELEGRAM_API_HASH = ""
+TELEGRAM_CANAL    = "sassla"       # Canal público a monitorear
+
+# --- Alerta sonora ---
+ARCHIVO_ALERTA_SISMICA  = "alerta_sismica.wav"
+ARCHIVO_SILENCIO        = "silencio.wav"
+ARCHIVO_SISMO_REPORTE   = "sismo_reporte.wav"   # WAV del reporte sísmico (NO pisa clima_actual)
+ARCHIVO_SISMO_ESPERA    = "sismo_espera.wav"     # TTS corto de espera mientras se recolecta info
+ARCHIVO_SISMO_LOCAL     = "ultimo_sismo.json"    # Datos del último sismo guardados localmente
+REPETICIONES_SISMO_REAL = 15       # repeticiones alerta para sismo real
+REPETICIONES_SIMULACRO  = 9        # repeticiones alerta para simulacro
+CICLOS_ENRIQUECIMIENTO  = 4        # ciclos de clima que re-consultan APIs sísmicas
+
+# --- Consultas post-evento ---
+SSN_RSS_URL             = "http://www.ssn.unam.mx/rss/ultimos-sismos.xml"
+
+# Respaldo informativo vía SSN XML (cuando SASSLA no emitió alerta en Telegram):
+# magnitud mínima, antigüedad máxima (minutos) y claves SSN de los estados de interés
+# para CDMX, Hidalgo y Estado de México (excluye BC, BCS, SON, SIN, norte y península).
+SISMO_SSN_RESPALDO_MIN_MAG = 5.0
+SISMO_SSN_RESPALDO_MAX_MIN = 180
+SISMO_SSN_RESPALDO_ESTADOS = [
+    "HGO", "MEX", "CDMX", "MOR", "PUE", "TLAX", "QRO", "GTO", "SLP",
+    "GRO", "OAX", "MICH", "CHIS", "VER", "COL", "JAL",
+]
+
+# URL de la API USNO para estaciones solares (solsticios/equinoccios/perihelio/afelio)
+# No requiere API key. Se consulta una sola vez al arrancar; año como parámetro.
+USNO_SEASONS_URL        = "https://aa.usno.navy.mil/api/seasons"
+
+# Ventana de mención: número de días antes/después del evento para incluirlo en el reporte
+VENTANA_EVENTO_SOLAR_DIAS = 3
+
+# --- Bounding box México completo para consultas USGS ---
+SISMO_MIN_LAT = 14.0
+SISMO_MAX_LAT = 32.5
+SISMO_MIN_LON = -118.5
+SISMO_MAX_LON = -86.0
+SISMO_MIN_MAG = 3.5
+
+# Radio máximo (km) entre el epicentro del SSN y el evento de una agencia
+# internacional (USGS/EMSC/GFZ) para considerarlos el mismo sismo.
+SISMO_RADIO_COINCIDENCIA_KM = 150
+
+# Ventana de tiempo (minutos) alrededor del sismo para buscar eventos en las agencias.
+SISMO_VENTANA_ANTES_MIN   = 10
+SISMO_VENTANA_DESPUES_MIN = 15
+
+# Archivo local con los simulacros programados
+ARCHIVO_SIMULACROS = "simulacros.json"

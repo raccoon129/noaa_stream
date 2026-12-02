@@ -60,8 +60,12 @@ def _parsear_item(item) -> Optional[dict]:
     title = item.findtext("title", "").strip()
     desc  = item.findtext("description", "")
 
-    # --- TÍTULO: "4.0, 17 km al SURESTE de PETATLAN, GRO" ---
-    m_title = re.match(r"([\d.]+),\s*(.+)", title)
+    # --- TÍTULO: "4.0, 17 km al SURESTE de PETATLAN, GRO" o "Preliminar: M 4.9, ..." ---
+    m_title = re.match(
+        r"^(?:Preliminar:\s*)?(?:(?:M|Magnitud)\s*)?([\d.]+),\s*(.+)",
+        title,
+        re.IGNORECASE,
+    )
     if not m_title:
         return None
 
@@ -121,15 +125,16 @@ def _parsear_item(item) -> Optional[dict]:
 
 def _obtener_items_rss() -> list:
     """
-    Descarga y parsea el feed RSS del SSN.
+    Descarga y parsea el feed RSS/XML del SSN reutilizando el cliente con reintentos
+    y caché corta de sismo_apis._fetch_ssn_root() para evitar descargas duplicadas
+    en un mismo ciclo de recolección.
     Retorna lista de dicts (uno por <item>), o lista vacía si falla.
     """
     try:
-        res = requests.get(config.SSN_RSS_URL, timeout=10)
-        if res.status_code != 200:
-            print(f"[SSN_RSS] - {estado.ts()} ⚠️  RSS devolvió HTTP {res.status_code}")
+        from sismo_apis import _fetch_ssn_root
+        root = _fetch_ssn_root()
+        if root is None:
             return []
-        root = ET.fromstring(res.content)
         items_raw = root.findall(".//item")
         resultado = []
         for item in items_raw:

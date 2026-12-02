@@ -1,6 +1,11 @@
-# rev 16.7.0
-# rev anterior: rev 16.6.0
+# rev 16.8.0
+# rev anterior: rev 16.7.0
 # Changelog:
+#   16.8.0 — Respaldo sísmico vía SSN XML: en cada ciclo de actualizar_audio_clima(),
+#            si no hay alerta ni seguimiento activo de SASSLA, se invoca
+#            sismo.verificar_respaldo_ssn_xml() para detectar sismos relevantes
+#            recientes, enriquecerlos con APIs internacionales y añadirlos de forma
+#            informativa a la locución durante CICLOS_ENRIQUECIMIENTO.
 #   16.7.0 — Diagnóstico de caídas de Icecast: dj.verificar_stream() se llama antes de
 #            cada reporte, en la música de espera y al iniciar una alerta sísmica.
 #            El primer reporte del arranque corre en hilo aparte (antes bloqueaba el
@@ -176,13 +181,24 @@ def actualizar_audio_clima():
                 estado.estaciones_guardadas_bd.add(clave_bd)
 
         # --------------------------------------------------
-        # 5. Construcción del prompt
+        # 5. Construcción del prompt (incluye respaldo sísmico XML si SASSLA no alertó)
         # --------------------------------------------------
         contexto = None
         if estado.sismo_activo and estado.ciclos_sismo_restantes > 0:
             contexto = sismo.enriquecer_con_apis()
         elif estado.sismo_activo:
             contexto = estado.datos_sismo
+        elif not estado.alerta_sismica:
+            contexto = sismo.verificar_respaldo_ssn_xml()
+
+        # Evitar duplicidad en el prompt si el evento nacional enriquecido ocurrió en Hidalgo
+        if contexto and eventos_ssn and contexto.get("hora_evento_sassla"):
+            hora_ctx = str(contexto["hora_evento_sassla"])[:16]
+            eventos_ssn = [
+                ev for ev in eventos_ssn
+                if not str(ev.get("clave", "")).startswith(hora_ctx)
+            ]
+
         texto_prompt = prompt.construir_prompt(
             datos_conagua, owm, aqi, datos_met["forecast"],
             contexto_sismo=contexto,

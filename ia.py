@@ -1,6 +1,18 @@
-# rev 15.4.0
-# rev anterior: rev 15.3.0
+# rev 15.5.0
+# rev anterior: rev 15.4.0
 # Changelog:
+#   15.5.0 — Soporte para modelos Gemini 3.8 y Gemini 4 con razonamiento dinámico:
+#            1) Se desactiva/minimiza el thinking vía generationConfig
+#               ({"thinkingConfig": {"thinkingBudget": 0}}) en modelos no-lite,
+#               reduciendo la latencia de ~50-58 s a ~8-18 s. Se omite en modelos
+#               *-lite (que rechazan thinkingBudget=0 con HTTP 400 y ya operan sin
+#               thinking), e incluye reintento automático sin generationConfig si un
+#               modelo devuelve HTTP 400.
+#            2) Timeout por tupla (connect=10s, read) diferenciado: (10, 55) para
+#               gemini-4*/gemini-3.8*/pro y (10, 30) para el resto, sin afectar a
+#               modelos anteriores ni a OpenRouter.
+#            3) _extraer_texto_gemini() filtra cualquier part con thought=True antes
+#               de concatenar y limpiar con _strip_thinking().
 #   15.4.0 — _generar_openrouter() refactorizada con soporte de nivel (0/1).
 #            Si el modelo principal de OpenRouter falla, se intenta automáticamente
 #            con MODELO_OPENROUTER_RESPALDO antes de declarar fallo total.
@@ -22,6 +34,7 @@
 #            Credenciales y nombres de modelos se leen desde config.py.
 
 import re
+import time
 from typing import Optional, Tuple
 
 import requests
@@ -131,6 +144,9 @@ def _generar_openrouter(prompt, nivel=0):
             texto = _strip_thinking(
                 respuesta.json()["choices"][0]["message"].get("content") or ""
             )
+            if not texto.strip():
+                print(f"[ERROR] - {estado.ts()} OpenRouter ({modelo_actual}) devolvió contenido vacío")
+                return _siguiente_openrouter("Respuesta vacía del modelo")
             label = _OR_NIVEL_LABELS.get(nivel, str(nivel))
             print(
                 f"[IA] - {estado.ts()} ✅ Guion generado con éxito por el modelo de "
@@ -175,6 +191,50 @@ def _modelo_para_nivel(nivel):
     return None
 
 
+def _admite_thinking_budget_cero(modelo):
+    # type: (str) -> bool
+    """
+    Indica si conviene enviar thinkingBudget=0 para suprimir el razonamiento por defecto.
+    - Los modelos *-lite y series 1.x/2.0 no usan thinking dinámico y rechazan
+      thinkingBudget=0 con HTTP 400.
+    - Los modelos *-pro requieren modo thinking activo y también rechazan budget 0.
+    """
+    m = (modelo or "").lower()
+    if "lite" in m or "-pro" in m or m.startswith(("gemini-1.", "gemini-2.0")):
+        return False
+    return True
+
+
+def _timeout_gemini(modelo):
+    # type: (str) -> Tuple[int, int]
+    """
+    Retorna (connect_timeout, read_timeout) en segundos según la familia del modelo.
+    - connect=10 s para fallar rápido ante problemas de red/DNS.
+    - read=55 s en series recientes (gemini-3.6/3.7/3.8, gemini-4) y modelos pro;
+      read=30 s para el resto de modelos (2.5-flash, 3-flash, *-lite, etc.).
+    """
+    m = (modelo or "").lower()
+    if any(tag in m for tag in ("gemini-4", "gemini-3.8", "gemini-3.7", "gemini-3.6", "-pro")):
+        return (10, 55)
+    return (10, 30)
+
+
+def _extraer_texto_gemini(datos_json):
+    # type: (dict) -> str
+    """
+    Extrae únicamente las partes de texto finales del candidato de Gemini,
+    descartando estrictamente cualquier bloque marcado con thought=True.
+    Si todas las partes eran de pensamiento interno, retorna cadena vacía
+    para que el llamador escale al siguiente modelo sin filtrar el thinking.
+    """
+    parts = datos_json["candidates"][0]["content"].get("parts") or []
+    visibles = [
+        p["text"] for p in parts
+        if isinstance(p, dict) and not p.get("thought") and "text" in p
+    ]
+    return _strip_thinking("".join(visibles)) if visibles else ""
+
+
 def _generar_gemini(prompt, nivel=0):
     # type: (str, int) -> Tuple[Optional[str], str, Optional[str]]
     """
@@ -204,7 +264,17 @@ def _generar_gemini(prompt, nivel=0):
         "{0}:generateContent?key={1}".format(modelo_actual, config.GEMINI_API_KEY)
     )
     headers = {"Content-Type": "application/json"}
-    payload = {"contents": [{"parts": [{"text": prompt}]}]}
+    payload_base = {"contents": [{"parts": [{"text": prompt}]}]}
+    usar_thinking_cero = _admite_thinking_budget_cero(modelo_actual)
+    if usar_thinking_cero:
+        payload = {
+            "contents": payload_base["contents"],
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}},
+        }
+    else:
+        payload = payload_base
+
+    timeout_cfg = _timeout_gemini(modelo_actual)
 
     def _siguiente_escalon():
         # type: () -> Tuple[Optional[str], str, Optional[str]]
@@ -219,9 +289,22 @@ def _generar_gemini(prompt, nivel=0):
         return _generar_openrouter(prompt)
 
     try:
-        respuesta = requests.post(url, headers=headers, json=payload, timeout=30)
+        respuesta = requests.post(url, headers=headers, json=payload, timeout=timeout_cfg)
+        # Salvaguarda 1: si un modelo rechaza thinkingBudget=0 con HTTP 400,
+        # reintentar una sola vez sin generationConfig antes de descartarlo.
+        if respuesta.status_code == 400 and usar_thinking_cero:
+            respuesta = requests.post(url, headers=headers, json=payload_base, timeout=timeout_cfg)
+        # Salvaguarda 2: ante un pico momentáneo de demanda (HTTP 503), esperar 2 s
+        # y hacer un único reintento antes de escalar al respaldo.
+        elif respuesta.status_code == 503:
+            time.sleep(2)
+            respuesta = requests.post(url, headers=headers, json=payload, timeout=timeout_cfg)
+
         if respuesta.status_code == 200:
-            texto = _strip_thinking(respuesta.json()["candidates"][0]["content"]["parts"][0]["text"])
+            texto = _extraer_texto_gemini(respuesta.json())
+            if not texto.strip():
+                print(f"[ERROR] - {estado.ts()} API Gemini ({modelo_actual}) devolvió texto vacío")
+                return _siguiente_escalon()
             label = _NIVEL_LABELS.get(nivel, str(nivel))
             print(f"[IA] - {estado.ts()} ✅ Guion generado con éxito por Gemini {label}: {modelo_actual}")
             return texto, modelo_actual, None

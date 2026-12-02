@@ -1,6 +1,8 @@
-# rev 15.2.0
-# rev anterior: rev 15.0.0
+# rev 15.3.0
+# rev anterior: rev 15.2.0
 # Changelog:
+#   15.3.0 — Se añade sismos_procesados: registro en RAM de sismos ya atendidos
+#            (por SASSLA o por respaldo SSN XML) para evitar re-activaciones.
 #   15.2.0 — Se añade caché de estaciones solares USNO (estaciones_solares,
 #            anio_estaciones_cache). Se consultan una vez al arrancar desde
 #            noaa_str.iniciar_estacion() y se reutilizan por todo el año.
@@ -67,6 +69,12 @@ sismo_es_simulacro: bool = False
 # Se asigna justo después del INSERT inicial para que enriquecer_con_apis()
 # usa siempre el ID correcto (evita race condition con _obtener_ultimo_id_evento).
 ultimo_id_sismo_bd: int = None
+
+# Lista de sismos ya procesados en esta sesión (vía SASSLA o respaldo SSN XML).
+# Cada elemento es un dict {"dt": datetime, "lat": Optional[float], "lon": Optional[float]}.
+# Evita volver a disparar el seguimiento informativo cuando los ciclos terminan
+# pero el sismo sigue presente en el XML del SSN.
+sismos_procesados: list = []
 
 
 # ==========================================

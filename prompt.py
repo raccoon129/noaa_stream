@@ -1,6 +1,10 @@
-# rev 17.5.0
-# rev anterior: rev 17.4.0
+# rev 17.6.0
+# rev anterior: rev 17.5.0
 # Changelog:
+#   17.6.0 — _bloque_sismo(): cuando el sismo proviene del respaldo informativo por XML
+#            del SSN (origen_deteccion == 'SSN_XML_SIN_ALERTA'), instruye mantener un
+#            tono estrictamente informativo y sereno (sin tono de alarma inmediata ni
+#            menciones a sistemas de alertamiento).
 #   17.5.0 — _bloque_sismo(): usa describir_usgs_para_prompt() para incluir
 #            indicadores extendidos de USGS (intensidad instrumental ShakeMap MMI,
 #            semáforo de impacto PAGER y reportes ciudadanos DYFI/CDI) cuando
@@ -515,7 +519,8 @@ def _bloque_sismo(contexto_sismo: Optional[dict]) -> str:
     # Aclaración de fuentes y fallback de magnitud si el SSN está caído
     nota_fuente_ssn_caido = ""
     if magnitud:
-        mag_str = f"magnitud preliminar {magnitud}"
+        es_prelim = contexto_sismo.get("ssn_es_preliminar", True)
+        mag_str = f"magnitud preliminar {magnitud}" if es_prelim else f"magnitud {magnitud}"
     else:
         usgs_m = contexto_sismo.get("usgs_magnitud")
         if usgs_m:
@@ -529,7 +534,11 @@ def _bloque_sismo(contexto_sismo: Optional[dict]) -> str:
             mag_str = "intensidad detectada"
 
     prof_str = f" a una profundidad de {prof} km" if prof is not None else ""
-    hora_str = f" ocurrido aproximadamente a las {hora_ev.split(' ')[1][:5]} hora local" if hora_ev else ""
+    hora_str = (
+        f" ocurrido aproximadamente a las {str(hora_ev).split(' ')[1][:5]} hora local"
+        if hora_ev and " " in str(hora_ev)
+        else ""
+    )
 
     # Intensidades de SASSLA: solo relevantes cuando aún no hay confirmación internacional.
     # Una vez que EMSC/GFZ/USGS confirman el evento, son datos desfasados.
@@ -583,9 +592,11 @@ def _bloque_sismo(contexto_sismo: Optional[dict]) -> str:
     if contexto_sismo.get("usgs_tsunami") == 1:
         extras.append("USGS (Servicio Geológico de los Estados Unidos) ha emitido alerta de tsunami")
     if contexto_sismo.get("replicas_detectadas"):
+        n_rep = contexto_sismo["replicas_detectadas"]
+        palabra_rep = "réplica posterior" if n_rep == 1 else "réplicas posteriores"
         extras.append(
             f"El SSN (Servicio Sismológico Nacional de México) ha registrado "
-            f"{contexto_sismo['replicas_detectadas']} réplicas posteriores al evento principal"
+            f"{n_rep} {palabra_rep} al evento principal"
         )
 
     if extras:
@@ -611,6 +622,15 @@ def _bloque_sismo(contexto_sismo: Optional[dict]) -> str:
                 "internacionales estará disponible en la próxima actualización'. "
             )
 
+    es_respaldo_xml = contexto_sismo.get("origen_deteccion") == "SSN_XML_SIN_ALERTA"
+    nota_tono = (
+        "IMPORTANTE SOBRE EL TONO: Dado que ha transcurrido tiempo desde el sismo, "
+        "infórmalo de manera estrictamente INFORMATIVA, serena y de seguimiento "
+        "(NO emplees tono de alarma ni de emergencia en curso, y NO menciones sistemas "
+        "de alertamiento ni que alguna alarma no se activó). "
+        if es_respaldo_xml else ""
+    )
+
     return (
         f"CONTEXTO SÍSMICO RECIENTE (CRÍTICO - INYECTAR AL INICIO DEL REPORTE, DESPUÉS DE LA HORA Y FECHA):\n"
         f"Fuente primaria: SSN (Servicio Sismológico Nacional de México — autoridad oficial mexicana en sismología).\n"
@@ -619,6 +639,7 @@ def _bloque_sismo(contexto_sismo: Optional[dict]) -> str:
         f"{intensidades_str}"
         f"{extras_str}"
         "Regla especial: Inicia el reporte meteorológico informando brevemente sobre este evento. "
+        f"{nota_tono}"
         "Genera un párrafo introductorio sobre el evento y posteriormente la explicación precisa con los datos conjunto a una interpretación objetiva: "
         f"'{mag_str} fue registrado{hora_str} con epicentro en {epicentro}{prof_str}...'. "
         f"{nota_actualizacion}"
