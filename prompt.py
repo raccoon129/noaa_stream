@@ -975,9 +975,9 @@ def construir_prompt(cna, owm, aqi, forecast=None, contexto_sismo=None,
 
         "Al inicio de la redacción, antes del saludo, coloca exactamente la siguiente "
         "cortinilla institucional:\n"
-        "\"Sistema automatizado de monitoreo climatológico preliminar con motivos de estudio; "
-        "transmitiendo las 24 horas del día, en la frecuencia de {fm} MegaHertz, con potencia "
-        "radiada de {mw} miliwatts. Los datos obtenidos son cortesía del Servicio Meteorológico "
+        "\"Sistema automatizado de monitoreo meteorológico preliminar con motivos de estudio; "
+        "transmitiendo las 24 horas del día, en la frecuencia de {fm} MegaHertz, con "
+        "{mw} miliwatts de potencia. Los datos obtenidos son cortesía del Servicio Meteorológico "
         "Nacional, CONAGUA, en conjunto con OpenWeather y Open-Meteo, procesados mediante "
         "inteligencia artificial generativa.\"\n\n"
         "Menciona que la fecha actual es {fecha} (en formato natural) y que la hora de la "
@@ -1000,4 +1000,16 @@ def construir_prompt(cna, owm, aqi, forecast=None, contexto_sismo=None,
         altitud_m=config.ALTITUD_M,
     )
 
-    return prompt
+    return _normalizar_espacios(prompt)
+
+
+def _normalizar_espacios(texto: str) -> str:
+    """Elimina espacios sobrantes: colapsa espacios internos repetidos, quita espacios
+    al final de línea, limita la sangría a 6 espacios y reduce saltos de línea múltiples."""
+    import re
+    lineas = []
+    for linea in texto.split("\n"):
+        sangria = len(linea) - len(linea.lstrip(" "))
+        cuerpo = re.sub(r" {2,}", " ", linea.strip(" \t"))
+        lineas.append((" " * min(sangria, 6) + cuerpo) if cuerpo else "")
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lineas)).strip()
