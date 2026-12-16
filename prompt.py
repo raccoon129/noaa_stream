@@ -1,6 +1,13 @@
-# rev 17.6.0
-# rev anterior: rev 17.5.0
+# rev 17.7.0
+# rev anterior: rev 17.6.0
 # Changelog:
+#   17.7.0 — _bloque_sismo() y Regla 18 (FUENTE 6): cuando un sismo se recupera únicamente
+#            al revisar el XML del SSN sin que haya sonado la alerta sísmica
+#            (origen_deteccion == 'SSN_XML_SIN_ALERTA' o actividad local FUENTE 6), se
+#            instruye aclarar explícitamente en la locución (en lenguaje natural, sin
+#            mencionar el término técnico 'XML') que no sonó la alerta sísmica y que el
+#            dato proviene de la revisión de los registros oficiales del SSN, evitando
+#            confusiones.
 #   17.6.0 — _bloque_sismo(): cuando el sismo proviene del respaldo informativo por XML
 #            del SSN (origen_deteccion == 'SSN_XML_SIN_ALERTA'), instruye mantener un
 #            tono estrictamente informativo y sereno (sin tono de alarma inmediata ni
@@ -623,17 +630,27 @@ def _bloque_sismo(contexto_sismo: Optional[dict]) -> str:
             )
 
     es_respaldo_xml = contexto_sismo.get("origen_deteccion") == "SSN_XML_SIN_ALERTA"
+    nota_origen_xml = (
+        "Modalidad de detección: Este evento NO activó ni hizo sonar la alerta sísmica; "
+        "la información se recuperó únicamente de forma informativa al revisar los registros "
+        "oficiales del Servicio Sismológico Nacional (SSN).\n"
+        if es_respaldo_xml else ""
+    )
     nota_tono = (
-        "IMPORTANTE SOBRE EL TONO: Dado que ha transcurrido tiempo desde el sismo, "
-        "infórmalo de manera estrictamente INFORMATIVA, serena y de seguimiento "
-        "(NO emplees tono de alarma ni de emergencia en curso, y NO menciones sistemas "
-        "de alertamiento ni que alguna alarma no se activó). "
+        "IMPORTANTE SOBRE EL TONO Y ACLARACIÓN AL OYENTE: Dado que ha transcurrido tiempo desde el sismo (mencionar cuanto tiempo ha transcurrido entre el evento y el momento de la generación de este reporte), "
+        "infórmalo de manera estrictamente INFORMATIVA y de seguimiento "
+        "(NO emplees tono de alarma ni de emergencia en curso). "
+        "Para evitar confusiones, ACLARA explícitamente y con naturalidad que para este evento "
+        "no sonó la alerta sísmica (en este sistema) y que la información únicamente se recuperó al revisar los "
+        "registros oficiales del Servicio Sismológico Nacional (no menciones términos informáticos "
+        "como 'XML' o 'feed'; refiérete a ellos como los registros o el boletín oficial del SSN). "
         if es_respaldo_xml else ""
     )
 
     return (
         f"CONTEXTO SÍSMICO RECIENTE (CRÍTICO - INYECTAR AL INICIO DEL REPORTE, DESPUÉS DE LA HORA Y FECHA):\n"
         f"Fuente primaria: SSN (Servicio Sismológico Nacional de México — autoridad oficial mexicana en sismología).\n"
+        f"{nota_origen_xml}"
         f"{nota_fuente_ssn_caido}"
         f"Ha ocurrido un sismo{hora_str} de {mag_str} con epicentro en {epicentro}{prof_str}.\n"
         f"{intensidades_str}"
@@ -686,6 +703,7 @@ def _bloque_ssn_hgo(eventos_ssn: list) -> str:
     cuerpo = "\n".join(lineas)
     return (
         "FUENTE 6 (SSN/Servicio Sismológico Nacional — Actividad sísmica local):\n"
+        "Modalidad: Información recuperada al revisar periódicamente los registros del SSN (sin activación de alerta sísmica).\n"
         "Se han registrado los siguientes sismos en el estado de Hidalgo:\n"
         f"{cuerpo}\n"
     )
@@ -960,7 +978,10 @@ def construir_prompt(cna, owm, aqi, forecast=None, contexto_sismo=None,
 
         "18. Actividad sísmica local (FUENTE 6 — SSN): si la FUENTE 6 está disponible, "
         "significa que el SSN registró un sismo en el estado de Hidalgo "
-        "que es relevante. Menciónalo de forma INFORMATIVA al inicio del reporte. "
+        "que es relevante. Menciónalo de forma INFORMATIVA al inicio del reporte, aclarando con "
+        "naturalidad que no sonó la alerta sísmica sonora y que el dato se recuperó al revisar los registros "
+        "oficiales del Servicio Sismológico Nacional (sin usar términos informáticos como 'XML'), "
+        "para evitar confusiones. "
         "Usa los datos que aparecen en la FUENTE 6: magnitud, hora (en formato natural), ubicación referencial y "
         "profundidad en kilómetros. Debe extenderse la información disponible sin generar ambigüedad. "
         "Si la FUENTE 6 NO aparece en este prompt, NO menciones ningún sismo, temblor ni actividad sísmica "

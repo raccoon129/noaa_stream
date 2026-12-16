@@ -1,6 +1,12 @@
-# rev 16.5.0
-# rev anterior: rev 16.4.0
+# rev 16.6.0
+# rev anterior: rev 16.5.0
 # Changelog:
+#   16.6.0 — Se envían explícitamente creado_en (reportes_climatologicos) y
+#            timestamp_actualizacion (historial_condiciones_especiales) con el reloj
+#            del entorno local (datetime.datetime.now()), igual que el resto de tablas,
+#            y se sincroniza SET time_zone de la sesión MySQL con el huso del entorno
+#            para evitar que DEFAULT CURRENT_TIMESTAMP o NOW() graben en hora del
+#            servidor remoto.
 #   16.5.0 — INSERT de datos_fase_lunar ampliado con las 8 columnas de migración v19:
 #            crepusculo_inicio, crepusculo_fin, mediodia_solar, dia_semana,
 #            fase_cercana_nombre, fase_cercana_fecha, fase_cercana_hora,
@@ -56,10 +62,15 @@ def _limpiar_hora_bd(hora_str: Optional[str]) -> Optional[str]:
 # ==========================================
 
 def obtener_conexion_bd():
-    """Abre y retorna una conexión MySQL. Retorna None si falla."""
+    """Abre y retorna una conexión MySQL sincronizada al horario del entorno local. Retorna None si falla."""
     try:
         conexion = mysql.connector.connect(**config.BD_CONFIG)
         if conexion.is_connected():
+            offset = datetime.datetime.now().astimezone().strftime("%z")  # ej. "-0600"
+            if len(offset) == 5:
+                cursor_tz = conexion.cursor()
+                cursor_tz.execute("SET time_zone = %s", (f"{offset[:3]}:{offset[3:]}",))
+                cursor_tz.close()
             return conexion
     except ErrorMySQL as e:
         print(f"[BD] - {estado.ts()} ⚠️  No se pudo conectar a MySQL: {e}")
@@ -134,14 +145,15 @@ def guardar_reporte_en_bd(datos_reporte: dict) -> Optional[int]:
             "guion_texto":        datos_reporte["guion_texto"],
             "modelo_ia_usado":    datos_reporte["modelo_ia_usado"],
             "guion_generado":     datos_reporte["guion_generado"],
+            "creado_en":          datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         cursor.execute(
             """INSERT INTO reportes_climatologicos (
                    fecha_reporte, hora_reporte, timestamp_completo, ciudad,
-                   guion_texto, modelo_ia_usado, guion_generado
+                   guion_texto, modelo_ia_usado, guion_generado, creado_en
                ) VALUES (
                    %(fecha_reporte)s, %(hora_reporte)s, %(timestamp_completo)s, %(ciudad)s,
-                   %(guion_texto)s, %(modelo_ia_usado)s, %(guion_generado)s
+                   %(guion_texto)s, %(modelo_ia_usado)s, %(guion_generado)s, %(creado_en)s
                )""",
             datosPlanos,
         )
@@ -475,6 +487,7 @@ def guardar_condicion_especial(datos_evento: dict) -> Optional[int]:
         """
         # Garantizar claves opcionales con valor por defecto para evitar KeyError
         datos_completo = {
+            "timestamp_evento":         datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "fuente_alerta":            None,
             "datos_fuente_primaria":    None,
             "datos_fuente_secundaria":  None,
@@ -536,11 +549,13 @@ def guardar_historial_condicion_especial(evento_id: int, datos_historial: dict) 
         cursor = conexion.cursor()
         sql = """
             INSERT INTO historial_condiciones_especiales (
-                condicion_especial_id, subtipo, descripcion, ubicacion, latitud, longitud,
+                condicion_especial_id, timestamp_actualizacion,
+                subtipo, descripcion, ubicacion, latitud, longitud,
                 datos_fuente_primaria, datos_fuente_secundaria, datos_investigacion,
                 guion_analisis, prompt_analisis, modelo_ia_usado
             ) VALUES (
-                %(condicion_especial_id)s, %(subtipo)s, %(descripcion)s, %(ubicacion)s, %(latitud)s, %(longitud)s,
+                %(condicion_especial_id)s, %(timestamp_actualizacion)s,
+                %(subtipo)s, %(descripcion)s, %(ubicacion)s, %(latitud)s, %(longitud)s,
                 %(datos_fuente_primaria)s, %(datos_fuente_secundaria)s, %(datos_investigacion)s,
                 %(guion_analisis)s, %(prompt_analisis)s, %(modelo_ia_usado)s
             )
@@ -548,6 +563,7 @@ def guardar_historial_condicion_especial(evento_id: int, datos_historial: dict) 
         # Valores por defecto para evitar KeyErrors
         datos_completo = {
             "condicion_especial_id":   evento_id,
+            "timestamp_actualizacion": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "subtipo":                 None,
             "descripcion":             None,
             "ubicacion":               None,

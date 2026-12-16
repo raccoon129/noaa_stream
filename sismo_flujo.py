@@ -1,7 +1,10 @@
 # sismo_flujo.py — Orquestación del flujo sísmico (alerta + enriquecimiento)
-# rev 15.5.0
-# rev anterior: rev 15.4.0
+# rev 15.6.0
+# rev anterior: rev 15.5.0
 # Changelog:
+#   15.6.0 — Sustitución de NOW() - INTERVAL en consultas SQL por umbrales calculados
+#            con datetime.datetime.now() del entorno local para evitar desfases con el
+#            reloj del servidor MySQL remoto.
 #   15.5.0 — Se añade verificar_respaldo_ssn_xml(): revisa el XML del SSN en cada
 #            ciclo de reporte climatológico cuando no hay alerta activa de SASSLA.
 #            Si detecta un sismo reciente >= SISMO_SSN_RESPALDO_MIN_MAG dentro de
@@ -511,13 +514,15 @@ def _sismo_ya_atendido(dt_cand, lat_cand, lon_cand):
     try:
         conexion = bd.obtener_conexion_bd()
         if conexion:
+            umbral_12h = (datetime.datetime.now() - datetime.timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S")
             cursor = conexion.cursor()
             cursor.execute(
                 "SELECT timestamp_evento, latitud, longitud, "
                 "       datos_fuente_secundaria, datos_fuente_primaria "
                 "FROM condiciones_especiales "
-                "WHERE tipo = 'SISMO' AND timestamp_evento >= NOW() - INTERVAL 12 HOUR "
-                "ORDER BY id DESC LIMIT 15"
+                "WHERE tipo = 'SISMO' AND timestamp_evento >= %s "
+                "ORDER BY id DESC LIMIT 15",
+                (umbral_12h,),
             )
             filas = cursor.fetchall() or []
             cursor.close()
@@ -674,11 +679,13 @@ def _obtener_ultimo_id_evento():
     try:
         conexion = bd.obtener_conexion_bd()
         if conexion:
+            umbral_3h = (datetime.datetime.now() - datetime.timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
             cursor = conexion.cursor()
             cursor.execute(
                 "SELECT id FROM condiciones_especiales "
-                "WHERE tipo = 'SISMO' AND timestamp_evento >= NOW() - INTERVAL 3 HOUR "
-                "ORDER BY id DESC LIMIT 1"
+                "WHERE tipo = 'SISMO' AND timestamp_evento >= %s "
+                "ORDER BY id DESC LIMIT 1",
+                (umbral_3h,),
             )
             row = cursor.fetchone()
             cursor.close()
